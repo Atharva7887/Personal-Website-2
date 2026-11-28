@@ -193,7 +193,10 @@ export const projects: Project[] = [
       { stage: 'Explain', detail: 'Grad-CAM heat map and plain-language result (LangGraph)' },
     ],
     video: { src: '/video/skin-lesion-demo.mp4', title: 'Walkthrough of the screening web app: upload, result with Grad-CAM heat map, and care guidance', seconds: 36 },
-    links: [{ label: 'Code on GitHub', href: 'https://github.com/Atharva7887/Skin-disease-detection-system-with-AI' }],
+    links: [
+      { label: 'Live demo', href: 'https://scaatharva.netlify.app/' },
+      { label: 'Code on GitHub', href: 'https://github.com/Atharva7887/Skin-disease-detection-system-with-AI' },
+    ],
     sections: [
       {
         title: 'What changed in the rebuild',
@@ -201,6 +204,7 @@ export const projects: Project[] = [
           'Trained on HAM10000 plus ISIC 2019, with lesion-grouped splits to remove data leakage.',
           'Class-weighted loss for the heavy class imbalance, plus probability calibration and Grad-CAM checks.',
           'A Flask web app and API with tests, and a LangGraph triage pipeline.',
+          'The live demo runs all three models in the visitor’s browser, so photos never leave the device and no server is needed. The first check downloads about 174 MB of models once; after that a photo takes about 2 seconds.',
         ],
       },
       {
