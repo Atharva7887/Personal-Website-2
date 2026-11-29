@@ -1297,13 +1297,14 @@ export function mountRoom(canvas: HTMLCanvasElement, ev: RoomEvents, opts: { red
   const steps = (top: number, rest: number[]) => [top, ...rest].filter((v, i, a) => (i === 0 ? true : v < Math.min(...a.slice(0, i))))
   let ratios = steps(BASE_RATIO, [1.25, 1])
   let shadowSizes = steps(shadowSize, [2048, 1024])
-  // Ultra has three steps before those: bounce light off, then reflections off, then a lower internal resolution.
-  const PRE = ultra ? 3 : 0
-  const ULTRA_SCALE = [0.7, 0.55]
+  // Ultra has two steps before those: reflections off, then a lower internal resolution. (SSGI bounce light is off by
+  // default, see ultra.ts, so it is not a step.)
+  const PRE = ultra ? 2 : 0
+  const ULTRA_SCALE = [1, 0.75]
   let maxLevel = PRE + ratios.length - 1 + shadowSizes.length - 1
   let level = 0
   const applyLevel = () => {
-    post?.setEffects({ gi: level < 1, reflections: level < 2, scale: level < 3 ? ULTRA_SCALE[0] : ULTRA_SCALE[1] })
+    post?.setEffects({ gi: false, reflections: level < 1, scale: level < 2 ? ULTRA_SCALE[0] : ULTRA_SCALE[1] })
     const lvl = Math.max(0, level - PRE)
     const ratio = ratios[Math.min(lvl, ratios.length - 1)]
     if (renderer.getPixelRatio() !== ratio) renderer.setPixelRatio(ratio)
