@@ -3,6 +3,8 @@ import { EMAIL, RESUME_URL } from '../data/site'
 import { useReducedMotion } from '../components/motion'
 import type { RoomHandle, StopId } from '../three/room'
 import { PLACES, placeOf, type PlaceId } from '../three/places'
+import { GraphicsMenu } from '../components/GraphicsMenu'
+import { loadChoice, resolveTier, saveChoice, type TierChoice } from '../three/room/quality'
 
 interface Stop {
   id: Exclude<StopId, 'overview'>
@@ -132,6 +134,11 @@ export function Studio() {
   const [hover, setHover] = useState<StopId | null>(null)
   const [touring, setTouring] = useState(false)
   const [night, setNight] = useState(false)
+  // Graphics tier: Auto until the visitor picks one (remembered on this device).
+  const [graphics, setGraphics] = useState<TierChoice>('auto')
+  const graphicsRef = useRef<TierChoice>('auto')
+  graphicsRef.current = graphics
+  useEffect(() => setGraphics(loadChoice()), [])
   const [seen, setSeen] = useState<Set<string>>(new Set())
   const [credits, setCredits] = useState(false)
   const [dir, setDir] = useState<1 | -1>(1) // which way the visitor last moved through the tour
@@ -209,7 +216,7 @@ export function Studio() {
               if (!l) unlockedAt.current = performance.now()
             },
           },
-          { reduced, night: puneIsNight() },
+          { reduced, night: puneIsNight(), tier: resolveTier(loadChoice()) },
         )
         const finish = () => {
           if (cancelled) return
@@ -232,6 +239,7 @@ export function Studio() {
   }, [reduced])
 
   useEffect(() => room.current?.setNight(night), [night])
+  useEffect(() => room.current?.setQuality(resolveTier(graphics)), [graphics])
 
   const overview = () => {
     setActive(null)
@@ -367,6 +375,15 @@ export function Studio() {
           >
             {night ? 'Lights on' : 'Lights off'}
           </button>
+          <GraphicsMenu
+            choice={graphics}
+            dark={dark}
+            ultraReady={false}
+            onChoice={(c) => {
+              saveChoice(c)
+              setGraphics(c)
+            }}
+          />
           {entered && active && (
             <button onClick={closeCard} className={'btn min-h-[44px] px-4 text-sm ' + (dark ? 'bg-white text-ink' : 'btn-ink')}>
               Close

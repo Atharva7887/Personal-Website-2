@@ -12,6 +12,7 @@ import { dedupeMaterials, mergeStatic } from './room/merge'
 import { FIRE, GARDEN, READING, ROOM, fireSeatAt, inGarden } from './room/layout'
 import { createWalker, type Pose } from './room/walk'
 import { arcadeTexture, brickTexture, floorTexture, laptopTexture, monitorTexture, phoneTexture, plasterBump, posterTexture, rugTexture, woodTexture } from './room/textures'
+import { tierSettings, type Tier } from './room/quality'
 
 export type StopId = 'overview' | 'desk' | 'gpu' | 'phone' | 'poster' | 'gallery' | 'shelf' | 'plant' | 'arcade' | 'window' | 'door' | 'garden' | 'mug'
 
@@ -39,6 +40,8 @@ export interface RoomHandle {
   /** Sit on the seat you're next to, or stand up. */
   toggleSit: () => void
   setNight: (night: boolean) => void
+  /** Switch the graphics tier live (pixel ratio, shadows, colour, texture filtering). */
+  setQuality: (tier: Tier) => void
   /** The scene graph, for exporting the room (scripts/export-room). */
   scene: THREE.Scene
   /** Resolves once the 3D models have loaded (or failed to). */
@@ -75,12 +78,16 @@ const GALLERY = ['unhaze', 'protein-ml-pipelines', 'interaction-analysis-app', '
 const easeInOut = (t: number) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2)
 const noRaycast = () => {}
 
-export function mountRoom(canvas: HTMLCanvasElement, ev: RoomEvents, opts: { reduced: boolean; night: boolean }): RoomHandle {
-  const renderer = new THREE.WebGLRenderer({ canvas, antialias: true })
-  const BASE_RATIO = Math.min(window.devicePixelRatio, 1.75)
+export function mountRoom(canvas: HTMLCanvasElement, ev: RoomEvents, opts: { reduced: boolean; night: boolean; tier?: Tier }): RoomHandle {
+  // Ask for the discrete GPU. Only a hint (Chrome on Windows usually ignores it); the Studio tells people how to switch.
+  const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' })
+  const maxAniso = renderer.capabilities.getMaxAnisotropy()
+  let tier: Tier = opts.tier ?? 'balanced'
+  let settings = tierSettings(tier, maxAniso)
+  let BASE_RATIO = settings.maxRatio
   renderer.setPixelRatio(BASE_RATIO)
   renderer.shadowMap.enabled = true
-  renderer.shadowMap.type = THREE.PCFShadowMap
+  renderer.shadowMap.type = THREE.PCFShadowMap // r187 dropped PCFSoft; softness comes from the shadow radius
   // The shadow map is redrawn only when something that casts a shadow changes (models arriving, the sun
   // moving, the door swinging, a wall stepping aside), not every frame: it is by far the biggest cost.
   renderer.shadowMap.autoUpdate = false
@@ -94,13 +101,13 @@ export function mountRoom(canvas: HTMLCanvasElement, ev: RoomEvents, opts: { red
     renderer.shadowMap.needsUpdate = true
     dirty = true
   }
-  renderer.toneMapping = THREE.ACESFilmicToneMapping
+  renderer.toneMapping = settings.agx ? THREE.AgXToneMapping : THREE.ACESFilmicToneMapping
   renderer.outputColorSpace = THREE.SRGBColorSpace
 
   const scene = new THREE.Scene()
   const camera = new THREE.PerspectiveCamera(38, 1, 0.1, 100)
   // Dev only: lets the headless checks read where the camera is.
-  if (import.meta.env.DEV) Object.assign(window, { __studioCamera: camera, __studioScene: scene, __studioRenderer: renderer, __studioQuality: () => ({ level, pixelRatio: renderer.getPixelRatio(), shadow: sun.shadow.mapSize.x }) })
+  if (import.meta.env.DEV) Object.assign(window, { __studioCamera: camera, __studioScene: scene, __studioRenderer: renderer, __studioQuality: () => ({ tier, level, pixelRatio: renderer.getPixelRatio(), shadow: sun.shadow.mapSize.x }) })
   const kit = makeKit(scene)
   const { track, mat, mesh, box, tbox, cyl } = kit
 
@@ -834,8 +841,9 @@ export function mountRoom(canvas: HTMLCanvasElement, ev: RoomEvents, opts: { red
   sun.position.set(-14, 8.5, 3.5) // low enough to come in through the window and the door
   scene.add(sun.target)
   sun.castShadow = true
-  const shadowSize = window.innerWidth < 800 ? 2048 : 4096
+  let shadowSize = settings.shadow
   sun.shadow.mapSize.set(shadowSize, shadowSize)
+  sun.shadow.radius = settings.softShadows ? 3 : 1
   const sc = sun.shadow.camera
   // The scene runs from the far garden (x -18) to the room's right wall (x 6): the shadow camera covers all of it.
   sc.left = sc.bottom = -15
@@ -1250,9 +1258,10 @@ export function mountRoom(canvas: HTMLCanvasElement, ev: RoomEvents, opts: { red
   // (1.75 -> 1.25 -> 1), then the shadow map (4096 -> 2048 -> 1024). Frame time is the time between frames,
   // so on a 60 Hz screen this can only say "too slow", never "plenty of room"; it climbs back up only on
   // fast screens, at most once every 5 s, and stops climbing for good if that makes it slow again.
-  const ratios = [BASE_RATIO, 1.25, 1].filter((v, i, a) => (i === 0 ? true : v < Math.min(...a.slice(0, i))))
-  const shadowSizes = [shadowSize, 2048, 1024].filter((v, i, a) => (i === 0 ? true : v < Math.min(...a.slice(0, i))))
-  const maxLevel = ratios.length - 1 + shadowSizes.length - 1
+  const steps = (top: number, rest: number[]) => [top, ...rest].filter((v, i, a) => (i === 0 ? true : v < Math.min(...a.slice(0, i))))
+  let ratios = steps(BASE_RATIO, [1.25, 1])
+  let shadowSizes = steps(shadowSize, [2048, 1024])
+  let maxLevel = ratios.length - 1 + shadowSizes.length - 1
   let level = 0
   const applyLevel = () => {
     const ratio = ratios[Math.min(level, ratios.length - 1)]
@@ -1456,9 +1465,45 @@ export function mountRoom(canvas: HTMLCanvasElement, ev: RoomEvents, opts: { red
   io.observe(canvas)
   document.addEventListener('visibilitychange', syncRunning)
 
+  /** Every texture on every material in the scene gets the tier's anisotropy. */
+  const applyAnisotropy = () => {
+    scene.traverse((o) => {
+      const m = (o as THREE.Mesh).material
+      if (!m) return
+      for (const mm of Array.isArray(m) ? m : [m]) {
+        for (const v of Object.values(mm)) {
+          if (v instanceof THREE.Texture && v.anisotropy !== settings.anisotropy) {
+            v.anisotropy = settings.anisotropy
+            v.needsUpdate = true
+          }
+        }
+      }
+    })
+  }
+  ready.then(applyAnisotropy)
+  const setQuality = (t: Tier) => {
+    if (t === tier) return
+    const wasSoft = settings.softShadows
+    tier = t
+    settings = tierSettings(tier, maxAniso)
+    BASE_RATIO = settings.maxRatio
+    shadowSize = settings.shadow
+    ratios = steps(BASE_RATIO, [1.25, 1])
+    shadowSizes = steps(shadowSize, [2048, 1024])
+    maxLevel = ratios.length - 1 + shadowSizes.length - 1
+    level = 0
+    noMoreUp = false
+    recent.length = 0
+    renderer.toneMapping = settings.agx ? THREE.AgXToneMapping : THREE.ACESFilmicToneMapping
+    if (wasSoft !== settings.softShadows) sun.shadow.radius = settings.softShadows ? 3 : 1
+    applyLevel()
+    applyAnisotropy()
+  }
+
   return {
     scene,
     ready,
+    setQuality,
     focus,
     stand,
     walk,
