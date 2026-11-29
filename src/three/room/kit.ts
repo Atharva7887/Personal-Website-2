@@ -1,10 +1,11 @@
 import * as THREE from 'three'
 import { mulberry32 } from './textures'
+import type { NodeMaterials } from './gpu'
 
 type Mats = THREE.Material | THREE.Material[]
 
 /** Small building helpers shared by the room and the garden. Everything made here is disposed with the room. */
-export function makeKit(scene: THREE.Scene) {
+export function makeKit(scene: THREE.Scene, nodes?: NodeMaterials) {
   const disposables: { dispose: () => void }[] = []
   const track = <T extends { dispose: () => void }>(d: T) => {
     disposables.push(d)
@@ -66,7 +67,7 @@ export function makeKit(scene: THREE.Scene) {
   const cyl = (rTop: number, rBottom: number, h: number, m: Mats, x: number, y: number, z: number, parent: THREE.Object3D = scene, seg = 20) =>
     mesh(new THREE.CylinderGeometry(rTop, rBottom, h, seg), m, x, y, z, parent)
 
-  return { scene, track, rand, mat, mesh, box, tbox, cyl, dispose: () => disposables.forEach((d) => d.dispose()) }
+  return { scene, nodes, track, rand, mat, mesh, box, tbox, cyl, dispose: () => disposables.forEach((d) => d.dispose()) }
 }
 
 export type Kit = ReturnType<typeof makeKit>

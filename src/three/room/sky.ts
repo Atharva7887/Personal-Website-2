@@ -1,4 +1,5 @@
 import * as THREE from 'three'
+import type { GroundUniforms, NodeMaterials, SkyUniforms } from './gpu'
 
 // The sky: a gradient dome with a sun in it. Day is a pale blue sky and a bright sun; night is a sunset
 // (Pune evening) with the sun sitting on the horizon. Below the horizon it fades to the page colour, so the
@@ -103,8 +104,8 @@ void main() {
   #include <colorspace_fragment>
 }`
 
-export function buildSky(radius: number) {
-  const uniforms = {
+export function buildSky(radius: number, nodes?: NodeMaterials) {
+  const uniforms: SkyUniforms = {
     zenith: { value: new THREE.Color() },
     horizon: { value: new THREE.Color() },
     glow: { value: new THREE.Color() },
@@ -118,7 +119,8 @@ export function buildSky(radius: number) {
     cover: { value: 0.4 },
     time: { value: 0 },
   }
-  const mat = new THREE.ShaderMaterial({ uniforms, vertexShader: vert, fragmentShader: frag, side: THREE.BackSide, depthWrite: false, fog: false })
+  // On the WebGPU path the node-material twin (skyNodes.ts) reads these same uniform objects.
+  const mat = nodes ? nodes.sky(uniforms) : new THREE.ShaderMaterial({ uniforms: uniforms as unknown as Record<string, THREE.IUniform>, vertexShader: vert, fragmentShader: frag, side: THREE.BackSide, depthWrite: false, fog: false })
   const mesh = new THREE.Mesh(new THREE.SphereGeometry(radius, 48, 24), mat)
   mesh.renderOrder = -1
   mesh.frustumCulled = false
@@ -156,14 +158,14 @@ export function buildSky(radius: number) {
  * Distant ground for eye-level views: fields that fade into the horizon colour, so walking to the fence
  * doesn't look out over the empty page. Hidden from above, where the room floats on the page.
  */
-export function buildGround(radius: number) {
-  const uniforms = {
+export function buildGround(radius: number, nodes?: NodeMaterials) {
+  const uniforms: GroundUniforms = {
     ground: { value: new THREE.Color('#9fb489') },
     horizon: { value: new THREE.Color('#eef1f5') },
     fade: { value: new THREE.Vector2(21, radius * 0.9) },
   }
-  const mat = new THREE.ShaderMaterial({
-    uniforms,
+  const mat = nodes ? nodes.ground(uniforms) : new THREE.ShaderMaterial({
+    uniforms: uniforms as unknown as Record<string, THREE.IUniform>,
     vertexShader: /* glsl */ `
       varying vec2 vXZ;
       void main() {

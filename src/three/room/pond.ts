@@ -1,6 +1,7 @@
 import * as THREE from 'three'
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js'
 import type { Kit } from './kit'
+import type { WaterUniforms } from './gpu'
 import { canvasTexture, mulberry32 } from './textures'
 import { POND, POND_BANK, POND_WATER_Y, pondPoint } from './layout'
 
@@ -195,7 +196,7 @@ export function buildPond(k: Kit, garden: THREE.Group) {
   waterGeo.setAttribute('position', new THREE.Float32BufferAttribute(wpos, 3))
   waterGeo.setAttribute('aDepth', new THREE.Float32BufferAttribute(depth, 1))
   waterGeo.setIndex(widx)
-  const uniforms = {
+  const uniforms: WaterUniforms = {
     uTime: { value: 0 },
     uEnv: { value: null as THREE.Texture | null },
     uCentre: { value: new THREE.Vector3(POND.x, 0.25, POND.z) },
@@ -208,8 +209,11 @@ export function buildPond(k: Kit, garden: THREE.Group) {
     uSunColor: { value: new THREE.Color('#fff2d8') },
     uSunPower: { value: 1 },
   }
+  // On the WebGPU path the node-material twin (nodes.ts) reads these same uniform objects.
   const waterMat = track(
-    new THREE.ShaderMaterial({ uniforms, vertexShader: WATER_VERT, fragmentShader: WATER_FRAG, transparent: true, premultipliedAlpha: true, depthWrite: false, toneMapped: false, fog: false }),
+    k.nodes
+      ? k.nodes.water(uniforms)
+      : new THREE.ShaderMaterial({ uniforms: uniforms as unknown as Record<string, THREE.IUniform>, vertexShader: WATER_VERT, fragmentShader: WATER_FRAG, transparent: true, premultipliedAlpha: true, depthWrite: false, toneMapped: false, fog: false }),
   )
   const water = new THREE.Mesh(waterGeo, waterMat)
   water.name = 'Pond water'
@@ -336,6 +340,7 @@ export function buildPond(k: Kit, garden: THREE.Group) {
         .replace('#include <begin_vertex>', '#include <begin_vertex>\nfloat ph = instanceMatrix[3].x * 1.7 + instanceMatrix[3].z * 2.3;\ntransformed.x += sin(uSway * 1.3 + ph) * 0.07 * position.y * position.y;\ntransformed.z += cos(uSway * 0.9 + ph * 1.3) * 0.05 * position.y * position.y;')
     }
     m.customProgramCacheKey = () => 'reed-sway'
+    k.nodes?.sway(m, swayUniform)
     return m
   }
   const bladeGeo = (() => {
@@ -584,6 +589,7 @@ export function buildPond(k: Kit, garden: THREE.Group) {
     },
     setReflection(tex: THREE.Texture, centre: THREE.Vector3) {
       uniforms.uEnv.value = tex
+      waterMat.userData.setEnv?.(tex)
       uniforms.uCentre.value.copy(centre)
     },
     /** Hide what must not be in its own reflection (the water, the fish under it) while the cube map is taken. */

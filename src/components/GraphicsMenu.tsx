@@ -10,7 +10,7 @@ const NOTE: Record<Exclude<TierChoice, 'auto'>, string> = {
 const FLAG = 'chrome://flags/#force-high-performance-gpu'
 
 /** The Studio's graphics settings: a tier, plus a tip when the browser is running on integrated graphics. */
-export function GraphicsMenu({ choice, onChoice, dark, ultraReady }: { choice: TierChoice; onChoice: (c: TierChoice) => void; dark: boolean; ultraReady: boolean }) {
+export function GraphicsMenu({ choice, onChoice, dark }: { choice: TierChoice; onChoice: (c: TierChoice) => void; dark: boolean }) {
   const [open, setOpen] = useState(false)
   const [gpu, setGpu] = useState<GpuInfo | null>(null)
   const [copied, setCopied] = useState(false)
@@ -65,7 +65,7 @@ export function GraphicsMenu({ choice, onChoice, dark, ultraReady }: { choice: T
           <fieldset className="mt-3 space-y-1">
             <legend className="sr-only">Quality</legend>
             {(['auto', 'balanced', 'high', 'ultra'] as TierChoice[]).map((c) => {
-              const disabled = c === 'ultra' && (!webgpu || !ultraReady)
+              const disabled = c === 'ultra' && !webgpu
               return (
                 <label key={c} className={'flex cursor-pointer gap-3 rounded-2xl p-2.5 transition-colors ' + (choice === c ? 'bg-fog' : 'hover:bg-fog/60') + (disabled ? ' cursor-not-allowed opacity-50' : '')}>
                   <input type="radio" name={id + '-tier'} className="mt-1 accent-[#2f45ff]" checked={choice === c} disabled={disabled} onChange={() => onChoice(c)} />
@@ -76,9 +76,7 @@ export function GraphicsMenu({ choice, onChoice, dark, ultraReady }: { choice: T
                         ? `Picks ${LABEL[auto]} for this device, and steps down if frames get slow.`
                         : c === 'ultra' && !webgpu
                           ? 'Needs WebGPU, which this browser does not have.'
-                          : c === 'ultra' && !ultraReady
-                            ? 'Coming soon.'
-                            : NOTE[c]}
+                          : NOTE[c]}
                     </span>
                   </span>
                 </label>

@@ -13,6 +13,7 @@ import { FIRE, GARDEN, READING, ROOM, fireSeatAt, inGarden } from './room/layout
 import { createWalker, type Pose } from './room/walk'
 import { arcadeTexture, brickTexture, floorTexture, laptopTexture, monitorTexture, phoneTexture, plasterBump, posterTexture, rugTexture, woodTexture } from './room/textures'
 import { tierSettings, type Tier } from './room/quality'
+import type { UltraBackend, UltraFrame } from './room/gpu'
 
 export type StopId = 'overview' | 'desk' | 'gpu' | 'phone' | 'poster' | 'gallery' | 'shelf' | 'plant' | 'arcade' | 'window' | 'door' | 'garden' | 'mug'
 
@@ -27,6 +28,8 @@ export interface RoomEvents {
   onSeat?: (near: string | null, seated: string | null) => void
   /** While walking: the mouse was captured (look by moving it) or let go. */
   onLock?: (locked: boolean) => void
+  /** Ultra only: frames stay slow even with every effect stepped down, so a lighter tier would suit this device. */
+  onQualityHint?: (tier: Tier) => void
 }
 
 export interface RoomHandle {
@@ -42,6 +45,8 @@ export interface RoomHandle {
   setNight: (night: boolean) => void
   /** Switch the graphics tier live (pixel ratio, shadows, colour, texture filtering). */
   setQuality: (tier: Tier) => void
+  /** Which renderer is drawing: WebGL (Balanced, High) or WebGPU (Ultra). */
+  backend: 'webgl' | 'webgpu'
   /** The scene graph, for exporting the room (scripts/export-room). */
   scene: THREE.Scene
   /** Resolves once the 3D models have loaded (or failed to). */
@@ -78,11 +83,13 @@ const GALLERY = ['unhaze', 'protein-ml-pipelines', 'interaction-analysis-app', '
 const easeInOut = (t: number) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2)
 const noRaycast = () => {}
 
-export function mountRoom(canvas: HTMLCanvasElement, ev: RoomEvents, opts: { reduced: boolean; night: boolean; tier?: Tier }): RoomHandle {
+export function mountRoom(canvas: HTMLCanvasElement, ev: RoomEvents, opts: { reduced: boolean; night: boolean; tier?: Tier; ultra?: UltraBackend }): RoomHandle {
+  const ultra = opts.ultra ?? null
   // Ask for the discrete GPU. Only a hint (Chrome on Windows usually ignores it); the Studio tells people how to switch.
-  const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' })
-  const maxAniso = renderer.capabilities.getMaxAnisotropy()
-  let tier: Tier = opts.tier ?? 'balanced'
+  // (Ultra hands in a WebGPURenderer that was started, and checked, before the room was built.)
+  const renderer = ultra ? ultra.renderer : new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' })
+  const maxAniso = ultra ? ultra.maxAnisotropy : renderer.capabilities.getMaxAnisotropy()
+  let tier: Tier = ultra ? 'ultra' : opts.tier === 'ultra' ? 'high' : opts.tier ?? 'balanced'
   let settings = tierSettings(tier, maxAniso)
   let BASE_RATIO = settings.maxRatio
   renderer.setPixelRatio(BASE_RATIO)
@@ -92,6 +99,7 @@ export function mountRoom(canvas: HTMLCanvasElement, ev: RoomEvents, opts: { red
   // moving, the door swinging, a wall stepping aside), not every frame: it is by far the biggest cost.
   renderer.shadowMap.autoUpdate = false
   renderer.shadowMap.needsUpdate = true
+  // WebGPU keeps that switch on the light's shadow instead (set below, where the sun is made).
   // With reduced motion the room is drawn only when something changed; this marks that it did.
   let dirty = true
   const invalidate = () => {
@@ -99,6 +107,7 @@ export function mountRoom(canvas: HTMLCanvasElement, ev: RoomEvents, opts: { red
   }
   const refreshShadows = () => {
     renderer.shadowMap.needsUpdate = true
+    if (ultra) sun.shadow.needsUpdate = true
     dirty = true
   }
   renderer.toneMapping = settings.agx ? THREE.AgXToneMapping : THREE.ACESFilmicToneMapping
@@ -107,21 +116,33 @@ export function mountRoom(canvas: HTMLCanvasElement, ev: RoomEvents, opts: { red
   const scene = new THREE.Scene()
   const camera = new THREE.PerspectiveCamera(38, 1, 0.1, 100)
   // Dev only: lets the headless checks read where the camera is.
-  if (import.meta.env.DEV) Object.assign(window, { __studioCamera: camera, __studioScene: scene, __studioRenderer: renderer, __studioQuality: () => ({ tier, level, pixelRatio: renderer.getPixelRatio(), shadow: sun.shadow.mapSize.x }) })
-  const kit = makeKit(scene)
+  if (import.meta.env.DEV) Object.assign(window, { __studioCamera: camera, __studioScene: scene, __studioRenderer: renderer, __studioQuality: () => ({ tier, renderer: ultra ? 'webgpu' : 'webgl', adapter: ultra?.adapter, level, pixelRatio: renderer.getPixelRatio(), shadow: sun.shadow.mapSize.x }) })
+  const kit = makeKit(scene, ultra?.nodes)
+  // Ultra draws through a post pipeline (reflections, bounce light, temporal upscaling) instead of renderer.render().
+  const post: UltraFrame | null = ultra ? ultra.frame(scene, camera) : null
   const { track, mat, mesh, box, tbox, cyl } = kit
 
   // Soft reflections on wood, glass and metal.
-  const pmrem = new THREE.PMREMGenerator(renderer)
   const envScene = new RoomEnvironment()
-  const envTarget = pmrem.fromScene(envScene, 0.04)
+  let envTarget: { texture: THREE.Texture; dispose: () => void }
+  if (ultra) envTarget = ultra.environment(envScene)
+  else {
+    const pmrem = new THREE.PMREMGenerator(renderer)
+    envTarget = pmrem.fromScene(envScene, 0.04)
+    pmrem.dispose()
+  }
   scene.environment = envTarget.texture
-  pmrem.dispose()
 
   // The pond reflects a cube map taken once from its centre (not a live mirror, which would redraw the scene
   // every frame): after the models are in, and again whenever the sky changes.
-  const reflection = new THREE.WebGLCubeRenderTarget(256, { type: THREE.HalfFloatType, generateMipmaps: true, minFilter: THREE.LinearMipmapLinearFilter })
-  const reflectionCam = new THREE.CubeCamera(0.05, 100, reflection)
+  let reflection: { texture: THREE.Texture; camera: THREE.CubeCamera; update: (s: THREE.Scene) => void; dispose: () => void }
+  if (ultra) reflection = ultra.reflection(256)
+  else {
+    const target = new THREE.WebGLCubeRenderTarget(256, { type: THREE.HalfFloatType, generateMipmaps: true, minFilter: THREE.LinearMipmapLinearFilter })
+    const camera = new THREE.CubeCamera(0.05, 100, target)
+    reflection = { texture: target.texture, camera, update: (s) => camera.update(renderer, s), dispose: () => target.dispose() }
+  }
+  const reflectionCam = reflection.camera
 
   // Interactive groups
   const groups = new Map<StopId, THREE.Group>()
@@ -594,18 +615,27 @@ export function mountRoom(canvas: HTMLCanvasElement, ev: RoomEvents, opts: { red
     // Hold short of 100% until everything is in the scene (the page sets 100% when ready resolves).
     ev.onProgress?.(all ? Math.min(0.97, got / all) : 0)
   }
+  const hqFiles: Promise<Set<string>> | null = ultra
+    ? fetch(MODELS + 'hq/index.json').then((r) => (r.ok ? r.json() : [])).then((l: string[]) => new Set(l), () => new Set<string>())
+    : null
   const load = async (file: string) => {
     const entry = { loaded: 0, total: 0, done: false }
     progress.set(file, entry)
     let root: THREE.Group
+    const onProgress = (e: ProgressEvent) => {
+      entry.loaded = e.loaded
+      if (e.lengthComputable) entry.total = e.total
+      report()
+    }
     try {
-      root = (
-        await loader.loadAsync(MODELS + file, (e) => {
-          entry.loaded = e.loaded
-          if (e.lengthComputable) entry.total = e.total
-          report()
-        })
-      ).scene
+      // Ultra takes the full-size textures where a model has them (scripts/room-assets/hq-textures.mjs); if that file fails, the normal one.
+      if (hqFiles && (await hqFiles).has(file)) {
+        try {
+          root = (await loader.loadAsync(MODELS + 'hq/' + file, onProgress)).scene
+        } catch {
+          root = (await loader.loadAsync(MODELS + file, onProgress)).scene
+        }
+      } else root = (await loader.loadAsync(MODELS + file, onProgress)).scene
     } finally {
       entry.done = true
       report()
@@ -831,7 +861,8 @@ export function mountRoom(canvas: HTMLCanvasElement, ev: RoomEvents, opts: { red
     refreshShadows()
     modelsIn = true
     captureReflection()
-  })
+    post?.markMaterials()
+  }).then(() => post?.warm())
 
   // ---------- Lights ----------
   const hemi = new THREE.HemisphereLight('#ffffff', '#b89b7c', 0.6)
@@ -841,6 +872,10 @@ export function mountRoom(canvas: HTMLCanvasElement, ev: RoomEvents, opts: { red
   sun.position.set(-14, 8.5, 3.5) // low enough to come in through the window and the door
   scene.add(sun.target)
   sun.castShadow = true
+  if (ultra) {
+    sun.shadow.autoUpdate = false // static shadows, as above
+    sun.shadow.needsUpdate = true
+  }
   let shadowSize = settings.shadow
   sun.shadow.mapSize.set(shadowSize, shadowSize)
   sun.shadow.radius = settings.softShadows ? 3 : 1
@@ -859,9 +894,9 @@ export function mountRoom(canvas: HTMLCanvasElement, ev: RoomEvents, opts: { red
 
   // The sky, with the sun where the light comes from. By day it is high over the garden;
   // in the evening it sits low in the west, so it shows through the window.
-  const sky = buildSky(45)
+  const sky = buildSky(45, ultra?.nodes)
   scene.add(sky.mesh)
-  const ground = buildGround(42)
+  const ground = buildGround(42, ultra?.nodes)
   scene.add(ground.mesh)
   const SUN_TARGET = new THREE.Vector3(-6, 0, 0.5)
   const SUN_DAY = new THREE.Vector3(-8, 8.5, 3).normalize()
@@ -880,7 +915,7 @@ export function mountRoom(canvas: HTMLCanvasElement, ev: RoomEvents, opts: { red
     ground.mesh.visible = true
     reflectionCam.position.copy(pond.centre)
     sky.follow(reflectionCam)
-    reflectionCam.update(renderer, scene)
+    reflection.update(scene)
     sky.follow(camera)
     ground.mesh.visible = groundShown
     pond.hideForCapture(false)
@@ -1253,6 +1288,7 @@ export function mountRoom(canvas: HTMLCanvasElement, ev: RoomEvents, opts: { red
   let last = performance.now()
   let raf = 0
   let onScreen = true
+  let settle = 0
 
   // Adaptive quality. If frames take too long for a couple of seconds, drop a notch: first the pixel ratio
   // (1.75 -> 1.25 -> 1), then the shadow map (4096 -> 2048 -> 1024). Frame time is the time between frames,
@@ -1261,12 +1297,17 @@ export function mountRoom(canvas: HTMLCanvasElement, ev: RoomEvents, opts: { red
   const steps = (top: number, rest: number[]) => [top, ...rest].filter((v, i, a) => (i === 0 ? true : v < Math.min(...a.slice(0, i))))
   let ratios = steps(BASE_RATIO, [1.25, 1])
   let shadowSizes = steps(shadowSize, [2048, 1024])
-  let maxLevel = ratios.length - 1 + shadowSizes.length - 1
+  // Ultra has three steps before those: bounce light off, then reflections off, then a lower internal resolution.
+  const PRE = ultra ? 3 : 0
+  const ULTRA_SCALE = [0.7, 0.55]
+  let maxLevel = PRE + ratios.length - 1 + shadowSizes.length - 1
   let level = 0
   const applyLevel = () => {
-    const ratio = ratios[Math.min(level, ratios.length - 1)]
+    post?.setEffects({ gi: level < 1, reflections: level < 2, scale: level < 3 ? ULTRA_SCALE[0] : ULTRA_SCALE[1] })
+    const lvl = Math.max(0, level - PRE)
+    const ratio = ratios[Math.min(lvl, ratios.length - 1)]
     if (renderer.getPixelRatio() !== ratio) renderer.setPixelRatio(ratio)
-    const size = shadowSizes[Math.max(0, level - (ratios.length - 1))]
+    const size = shadowSizes[Math.max(0, lvl - (ratios.length - 1))]
     if (sun.shadow.mapSize.x !== size) {
       sun.shadow.mapSize.set(size, size)
       sun.shadow.map?.dispose()
@@ -1280,6 +1321,7 @@ export function mountRoom(canvas: HTMLCanvasElement, ev: RoomEvents, opts: { red
   let lastChange = 0
   let lastUp = -Infinity
   let noMoreUp = false
+  let hinted = false
   const adapt = (now: number, delta: number) => {
     if (opts.reduced || now < qualityFrom) return
     if (delta > 250) {
@@ -1291,6 +1333,11 @@ export function mountRoom(canvas: HTMLCanvasElement, ev: RoomEvents, opts: { red
     if (recent.length < 20 || now - recent[0][0] < WINDOW - 200) return
     const sorted = recent.map((w) => w[1]).sort((a, b) => a - b)
     const median = sorted[sorted.length >> 1]
+    if (median > 20 && level >= maxLevel && ultra && median > 24 && !hinted) {
+      hinted = true // every step is spent and it is still slow: Ultra is too heavy for this device
+      ev.onQualityHint?.('high')
+      return
+    }
     if (median > 20 && level < maxLevel) {
       level++
       if (now - lastUp < 10000) noMoreUp = true
@@ -1437,9 +1484,13 @@ export function mountRoom(canvas: HTMLCanvasElement, ev: RoomEvents, opts: { red
     }
     // Normally the room is alive (sway, steam, sky), so it draws every frame. With reduced motion nothing
     // moves by itself, so it draws only after something changed.
-    if (!opts.reduced || dirty) {
-      renderer.render(scene, camera)
+    if (!opts.reduced || dirty || settle > 0) {
+      // The temporal upscaler needs a few frames to fill in a still picture, so Ultra keeps drawing for a moment after a change.
+      if (ultra && dirty) settle = 24
+      if (post) post.render()
+      else renderer.render(scene, camera)
       dirty = false
+      if (settle > 0) settle--
     }
     raf = requestAnimationFrame(loop)
   }
@@ -1482,6 +1533,8 @@ export function mountRoom(canvas: HTMLCanvasElement, ev: RoomEvents, opts: { red
   }
   ready.then(applyAnisotropy)
   const setQuality = (t: Tier) => {
+    if (ultra) return // Ultra owns a different renderer: switching to or from it remounts the room
+    if (t === 'ultra') t = 'high'
     if (t === tier) return
     const wasSoft = settings.softShadows
     tier = t
@@ -1490,7 +1543,7 @@ export function mountRoom(canvas: HTMLCanvasElement, ev: RoomEvents, opts: { red
     shadowSize = settings.shadow
     ratios = steps(BASE_RATIO, [1.25, 1])
     shadowSizes = steps(shadowSize, [2048, 1024])
-    maxLevel = ratios.length - 1 + shadowSizes.length - 1
+    maxLevel = PRE + ratios.length - 1 + shadowSizes.length - 1
     level = 0
     noMoreUp = false
     recent.length = 0
@@ -1502,6 +1555,7 @@ export function mountRoom(canvas: HTMLCanvasElement, ev: RoomEvents, opts: { red
 
   return {
     scene,
+    backend: ultra ? 'webgpu' : 'webgl',
     ready,
     setQuality,
     focus,
@@ -1532,6 +1586,7 @@ export function mountRoom(canvas: HTMLCanvasElement, ev: RoomEvents, opts: { red
       kit.dispose()
       envTarget.dispose()
       reflection.dispose()
+      post?.dispose()
       envScene.dispose()
       sky.dispose()
       ground.dispose()

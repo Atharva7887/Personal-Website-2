@@ -4,7 +4,7 @@ import { useReducedMotion } from '../components/motion'
 import type { RoomHandle, StopId } from '../three/room'
 import { PLACES, placeOf, type PlaceId } from '../three/places'
 import { GraphicsMenu } from '../components/GraphicsMenu'
-import { loadChoice, resolveTier, saveChoice, type TierChoice } from '../three/room/quality'
+import { hasWebGPU, loadChoice, resolveTier, saveChoice, type Tier, type TierChoice } from '../three/room/quality'
 
 interface Stop {
   id: Exclude<StopId, 'overview'>
@@ -139,6 +139,10 @@ export function Studio() {
   const graphicsRef = useRef<TierChoice>('auto')
   graphicsRef.current = graphics
   useEffect(() => setGraphics(loadChoice()), [])
+  // Ultra draws with a different renderer (WebGPU), which a canvas cannot be switched to or from: going to or
+  // from Ultra builds the room again on a fresh canvas (the models come from the browser's cache).
+  const [mountKey, setMountKey] = useState(0)
+  const [notice, setNotice] = useState<string | null>(null)
   const [seen, setSeen] = useState<Set<string>>(new Set())
   const [credits, setCredits] = useState(false)
   const [dir, setDir] = useState<1 | -1>(1) // which way the visitor last moved through the tour
@@ -156,6 +160,9 @@ export function Studio() {
   const [mouseLocked, setMouseLocked] = useState(false) // walking with the mouse captured
   const unlockedAt = useRef(0) // Esc that lets the mouse go shouldn't also stop the walk
   const main = useRef<HTMLElement>(null)
+  // Where the visitor is, so a rebuilt room can put the camera back.
+  const here = useRef({ active: null as Stop['id'] | null, place: null as PlaceId | null, walking: false, night: false })
+  here.current = { active, place, walking, night }
 
   const open = (id: Stop['id']) => {
     if (walking) {
@@ -190,8 +197,35 @@ export function Studio() {
     const c = canvas.current
     if (!c) return
     let cancelled = false
-    import('../three/room').then(({ mountRoom }) => {
-      if (cancelled) return
+    const rebuilt = mountKey > 0
+    setLoaded(false)
+    setProgress(0)
+    const start = async () => {
+      // Ultra: start WebGPU first (a separate chunk). If it cannot, fall back to High on a fresh canvas.
+      let ultra: Awaited<ReturnType<typeof import('../three/room/ultra').createUltra>> = null
+      if (resolveTier(loadChoice()) === 'ultra' && hasWebGPU()) {
+        try {
+          ultra = await import('../three/room/ultra').then((m) => m.createUltra(c))
+        } catch (e) {
+          console.warn('Studio Ultra: could not load', e)
+        }
+        if (cancelled) {
+          ultra?.renderer.dispose()
+          return
+        }
+        if (!ultra) {
+          saveChoice('high')
+          setGraphics('high')
+          setNotice('Ultra could not start on this device, so the Studio is using High.')
+          setMountKey((k) => k + 1)
+          return
+        }
+      }
+      const { mountRoom } = await import('../three/room')
+      if (cancelled) {
+        ultra?.renderer.dispose()
+        return
+      }
       try {
         room.current = mountRoom(
           c,
@@ -215,19 +249,32 @@ export function Studio() {
               setMouseLocked(l)
               if (!l) unlockedAt.current = performance.now()
             },
+            onQualityHint: (t: Tier) => {
+              if (cancelled) return
+              saveChoice(t)
+              setGraphics(t)
+              setNotice('Ultra is too heavy on this device, so the Studio switched to High.')
+            },
           },
-          { reduced, night: puneIsNight(), tier: resolveTier(loadChoice()) },
+          { reduced, night: here.current.night || puneIsNight(), tier: resolveTier(loadChoice()), ultra: ultra ?? undefined },
         )
+        const r = room.current
         const finish = () => {
           if (cancelled) return
           setProgress(1)
           setLoaded(true)
+          if (!rebuilt) return
+          // Back where the visitor was.
+          const h = here.current
+          if (h.active) r.focus(h.active)
+          else if (h.place) h.walking ? r.walk(h.place) : r.stand(h.place)
         }
-        room.current.ready.then(finish, finish)
+        r.ready.then(finish, finish)
       } catch {
         setFailed(true)
       }
-    })
+    }
+    start()
     // Never keep anyone waiting forever: after 25 s, let them in with whatever has arrived.
     const giveUp = window.setTimeout(() => setLoaded(true), 25000)
     return () => {
@@ -236,10 +283,21 @@ export function Studio() {
       room.current?.dispose()
       room.current = null
     }
-  }, [reduced])
+  }, [reduced, mountKey])
 
   useEffect(() => room.current?.setNight(night), [night])
-  useEffect(() => room.current?.setQuality(resolveTier(graphics)), [graphics])
+  useEffect(() => {
+    const r = room.current
+    if (!r) return
+    const t = resolveTier(graphics)
+    if ((t === 'ultra' && hasWebGPU()) !== (r.backend === 'webgpu')) setMountKey((k) => k + 1)
+    else r.setQuality(t)
+  }, [graphics])
+  useEffect(() => {
+    if (!notice) return
+    const t = window.setTimeout(() => setNotice(null), 7000)
+    return () => window.clearTimeout(t)
+  }, [notice])
 
   const overview = () => {
     setActive(null)
@@ -346,7 +404,7 @@ export function Studio() {
   return (
     <main ref={main} id="main" className={'relative h-[100svh] overflow-hidden transition-colors duration-700 ' + (dark ? 'dark bg-[#0b0d1a] text-fog' : 'bg-fog text-ink')}>
       <script dangerouslySetInnerHTML={{ __html: NIGHT_SCRIPT }} />
-      <canvas ref={canvas} aria-hidden="true" className="absolute inset-0 h-full w-full touch-manipulation" />
+      <canvas key={'canvas' + mountKey} ref={canvas} aria-hidden="true" className="absolute inset-0 h-full w-full touch-manipulation" />
 
       <header className="pointer-events-none absolute inset-x-0 top-0 flex items-start justify-between gap-4 p-5 sm:p-7">
         <div className="pointer-events-auto flex flex-col items-start">
@@ -378,7 +436,6 @@ export function Studio() {
           <GraphicsMenu
             choice={graphics}
             dark={dark}
-            ultraReady={false}
             onChoice={(c) => {
               saveChoice(c)
               setGraphics(c)
@@ -674,7 +731,13 @@ export function Studio() {
       )}
       {walking && !stop && <WalkStick onMove={(x, y) => room.current?.setStick(x, y)} dark={dark} />}
 
-      <StudioLoader progress={progress} done={loaded || failed} dark={dark} />
+      {notice && (
+        <p role="status" className={'absolute bottom-6 left-1/2 z-30 max-w-[min(30rem,calc(100vw-2rem))] -translate-x-1/2 rounded-2xl px-4 py-3 text-center text-sm shadow-lg ' + (dark ? 'bg-white text-ink' : 'bg-ink text-fog')}>
+          {notice}
+        </p>
+      )}
+
+      <StudioLoader key={'loader' + mountKey} progress={progress} done={loaded || failed} dark={dark} />
 
       {/* Before the visit starts: a small scroll cue. */}
       {!entered && !failed && (
